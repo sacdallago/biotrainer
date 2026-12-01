@@ -68,6 +68,7 @@ class SetupStep(PipelineStep[BiotrainerPipelineContext]):
         # Calculate model hash
         config_for_hashing = deepcopy(context.config)
         config_for_hashing.pop("force_execution", None)  # Ignore as this does not affect the model
+        config_for_hashing.pop("output_dir", None)  # A location, not part of the model setup
         model_hash = calculate_model_hash(config=config_for_hashing,
                                           input_data=context.input_data,
                                           custom_trainer=context.custom_pipeline,
