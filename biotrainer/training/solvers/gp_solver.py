@@ -42,6 +42,9 @@ class GPSolver(Solver):
             raise TypeError("GPSolver requires network to be a GPModelAdapter")
 
         self.mll: Optional[gpytorch.mlls._MarginalLogLikelihood] = None
+        # An exact GP is conditioned on its training data, so checkpoints carry it
+        self._train_x: Optional[torch.Tensor] = None
+        self._train_y: Optional[torch.Tensor] = None
 
     def train(self, training_dataloader: DataLoader, validation_dataloader: DataLoader) -> List[EpochMetrics]:
         """
@@ -59,6 +62,7 @@ class GPSolver(Solver):
         logger.info(f"Accumulated {train_X.shape[0]} training samples")
 
         # Step 2: Initialize GP with full dataset
+        self._train_x, self._train_y = train_X, train_y
         self.network.ensure_initialized(train_x=train_X, train_y=train_y, device=self.device)
         self.mll = gpytorch.mlls.ExactMarginalLogLikelihood(
             self.network.likelihood, self.network.gp
@@ -375,6 +379,9 @@ class GPSolver(Solver):
         # Save likelihood state with 'likelihood.' prefix
         for k, v in self.network.likelihood.state_dict().items():
             state[f'likelihood.{k}'] = v.contiguous()
+        if self._train_x is not None:
+            state['train_x'] = self._train_x.detach().cpu().contiguous()
+            state['train_y'] = self._train_y.detach().cpu().contiguous()
 
         if self.log_dir:
             save_path = Path(self.log_dir) / self.checkpoint_name
@@ -402,16 +409,20 @@ class GPSolver(Solver):
         state = load_file(str(checkpoint_file))
         epoch = int(state['epoch'].item())
 
-        # If GP hasn't been initialized yet (e.g. loading for testing), initialize with dummy data
+        # If GP hasn't been initialized yet (e.g. loading for inference), condition it on the training data
         if self.network.gp is None or self.network.likelihood is None:
-            n_dummy = max(2, self.network.n_classes) if self.network._is_classification else 2
-            dummy_x = torch.zeros(n_dummy, self.network.n_features, device=self.device)
-            if self.network._is_classification:
-                # Need at least one sample per class for DirichletClassificationLikelihood
-                dummy_y = torch.arange(self.network.n_classes, device=self.device, dtype=torch.long)
+            if 'train_x' in state:
+                init_x, init_y = state['train_x'].to(self.device), state['train_y'].to(self.device)
             else:
-                dummy_y = torch.zeros(n_dummy, device=self.device, dtype=torch.float)
-            self.network.ensure_initialized(train_x=dummy_x, train_y=dummy_y, device=self.device)
+                # Checkpoints from before the training data was saved only support loading the hyperparameters
+                n_dummy = max(2, self.network.n_classes) if self.network._is_classification else 2
+                init_x = torch.zeros(n_dummy, self.network.n_features, device=self.device)
+                if self.network._is_classification:
+                    # Need at least one sample per class for DirichletClassificationLikelihood
+                    init_y = torch.arange(self.network.n_classes, device=self.device, dtype=torch.long)
+                else:
+                    init_y = torch.zeros(n_dummy, device=self.device, dtype=torch.float)
+            self.network.ensure_initialized(train_x=init_x, train_y=init_y, device=self.device)
 
         # Reconstruct GP state_dict (non-likelihood keys saved under 'gp.' prefix)
         gp_state = {k.replace('gp.', '', 1): v for k, v in state.items() if k.startswith('gp.')}
