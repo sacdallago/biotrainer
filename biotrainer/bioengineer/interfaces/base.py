@@ -6,9 +6,12 @@ from typing import List, Optional
 from abc import ABC, abstractmethod
 from biotrainer_core.data_classes import VariantScore, Variant, SingleMutationScore, ZeroShotMethod
 
-from ..bioengineer_utils import MAX_CONTEXT_LENGTH, convert_cat_jac_to_contact_map
+from ..bioengineer_utils import MAX_CONTEXT_LENGTH, JACOBIAN_PRECISIONS, convert_cat_jac_to_contact_map
 
+from ...shared import is_device_cuda, get_logger
 from ...embedding.interfaces import BiotrainerTokenizerMixin
+
+logger = get_logger(__name__)
 
 
 class BioEngineerModelWrapper(ABC, BiotrainerTokenizerMixin):
@@ -88,7 +91,7 @@ class BioEngineerModelWrapper(ABC, BiotrainerTokenizerMixin):
         Compute categorical Jacobian from logits per sequence (L x 20 mutations).
 
         Returns:
-            torch.Tensor (on CPU): [L, 20, L, 20]
+            torch.Tensor: [L, 20, L, 20]
         """
 
         raise NotImplementedError
@@ -219,13 +222,34 @@ class BioEngineerModelWrapper(ABC, BiotrainerTokenizerMixin):
             results.append(variant_score)
         return results
 
-    def zero_shot_contact_map_jacobian(self, sequence: str, batch_size: int = 32) -> np.ndarray:
+    def zero_shot_contact_map_jacobian(self, sequence: str, batch_size: int = 32,
+                                       jacobian_precision: str = "fp16") -> np.ndarray:
         """
         Derive contact map from categorical Jacobian.
 
         Returns:
             np.ndarray: [L, L]
         """
-        categorical_jacobian = self._compute_categorical_jacobian(sequence, batch_size)
-        contact_map = convert_cat_jac_to_contact_map(categorical_jacobian.double().numpy())
-        return contact_map
+        if jacobian_precision not in JACOBIAN_PRECISIONS:
+            raise ValueError(f"Jacobian precision {jacobian_precision} not supported, "
+                             f"must be one of {JACOBIAN_PRECISIONS}!")
+        # Reduced precision only pays off on CUDA
+        reduced_precision = jacobian_precision != "fp32" and is_device_cuda(self._device)
+        dtype = torch.bfloat16 if jacobian_precision == "bf16" else torch.float16
+        with torch.autocast(device_type=torch.device(self._device or "cpu").type, dtype=dtype,
+                            enabled=reduced_precision):
+            categorical_jacobian = self._compute_categorical_jacobian(sequence, batch_size)
+        # Reduced precision can overflow, so a Jacobian that is not finite is recomputed in fp32
+        if reduced_precision and not torch.isfinite(categorical_jacobian).all():
+            logger.warning(f"Categorical Jacobian of {self._name} is not finite in {jacobian_precision}, "
+                           f"recomputing it in fp32")
+            categorical_jacobian = self._compute_categorical_jacobian(sequence, batch_size)
+        # MPS has no float64, so the conversion runs on the CPU there
+        if categorical_jacobian.device.type == "mps":
+            categorical_jacobian = categorical_jacobian.cpu()
+        try:
+            contact_map = convert_cat_jac_to_contact_map(categorical_jacobian.double())
+        except torch.OutOfMemoryError:
+            # Not enough device memory for the float64 conversion, so it runs on the CPU
+            contact_map = convert_cat_jac_to_contact_map(categorical_jacobian.cpu().double())
+        return contact_map.cpu().numpy()
