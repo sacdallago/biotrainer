@@ -250,7 +250,7 @@ class BioEngineer:
     # ============================================================================
 
     def zero_shot_contact_map(self, method: ZeroShotMethod, sequence: str, batch_size: int = 32,
-                              jacobian_precision: str = "auto") -> np.ndarray:
+                              jacobian_precision: str = "fp16") -> np.ndarray:
         """
         Derive contact map (currently only supported: from categorical Jacobian).
 

@@ -454,7 +454,7 @@ class AutoEval:
     def pbc_zeroshot_contact(self, zero_shot_method: ZeroShotMethod = ZeroShotMethod.JACOBIAN_CONTACT,
                              task_filter: Optional[Callable[[AutoEvalTask], bool]] = None,
                              batch_size: int = 32,
-                             jacobian_precision: str = "auto",
+                             jacobian_precision: str = "fp16",
                              ):
         """
         Add PBC zero-shot contact prediction evaluation tasks to the AutoEval pipeline.
@@ -465,9 +465,9 @@ class AutoEval:
             ``lambda task: task.dataset_name == "casp14"``. Raises ValueError if it selects no task.
             One task per contact dataset.
         :param batch_size: Batch size to be used when computing the categorical Jacobian.
-        :param jacobian_precision: Precision of the categorical Jacobian's forward passes on CUDA: "auto", "fp16",
-            "bf16" or "fp32". fp16 and bf16 fall back to fp32 if the Jacobian is not finite, "auto" is fp16 until
-            that happens once. Always fp32 on other devices.
+        :param jacobian_precision: Precision of the categorical Jacobian's forward passes on CUDA: "fp16", "bf16"
+            (less accurate than fp16 on ESM2) or "fp32". fp16 and bf16 fall back to fp32 if the Jacobian is not
+            finite. Always fp32 on other devices.
         :return: The AutoEval instance for method chaining.
         """
         if jacobian_precision not in JACOBIAN_PRECISIONS:

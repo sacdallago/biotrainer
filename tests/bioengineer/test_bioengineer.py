@@ -450,30 +450,28 @@ class BioEngineerTests(unittest.TestCase):
                     np.testing.assert_allclose(contact_map, contact_map_fp32, rtol=0, atol=1e-2)
         self.assertFalse(np.array_equal(contact_maps["fp16"], contact_maps["bf16"]))
 
-    def test_contact_map_jacobian_auto_falls_back_to_fp32_for_the_rest_of_the_run(self):
-        """ "auto" recomputes a non-finite fp16 Jacobian in fp32 with one warning, and skips fp16 afterwards """
+    def test_contact_map_jacobian_falls_back_to_fp32_for_a_non_finite_fp16_jacobian(self):
+        """ A non-finite fp16 Jacobian is recomputed in fp32 with a warning, and the next protein tries fp16 again """
         from biotrainer.bioengineer.interfaces import base
         torch.manual_seed(0)
         engineer = _StandardEngineer()
         engineer._model = _LinearLocalModel()
         # Weights this large overflow fp16, but not fp32
         engineer._model.linear.weight.data.mul_(1e5)
-        sequences = [self.jacobian_sequence, self.jacobian_sequence[::-1]]
+        sequence = self.jacobian_sequence
 
         with mock.patch("biotrainer.bioengineer.interfaces.base.is_device_cuda", return_value=True):
             with self.assertLogs(base.logger, level="WARNING") as logs:
-                contact_maps = []
-                for sequence in sequences:
-                    contact_maps.append(engineer.zero_shot_contact_map_jacobian(sequence, batch_size=8,
-                                                                                jacobian_precision="auto"))
-                    # The first sequence falls back to fp32 and the second skips fp16, so both record fp32
-                    self.assertEqual(engineer.last_jacobian_precision, "fp32")
+                contact_map = engineer.zero_shot_contact_map_jacobian(sequence, batch_size=8)
+                self.assertEqual(engineer.last_jacobian_precision, "fp32")
+                # Back to weights that do not overflow, so the next protein stays in fp16
+                engineer._model.linear.weight.data.div_(1e5)
+                engineer.zero_shot_contact_map_jacobian(sequence[::-1], batch_size=8)
+                self.assertEqual(engineer.last_jacobian_precision, "fp16")
 
-        # Both sequences overflow in fp16, so a second warning would mean the second one tried fp16 again
         self.assertEqual(len(logs.records), 1)
-        for sequence, contact_map in zip(sequences, contact_maps):
-            self.assertTrue(np.array_equal(contact_map,
-                                           engineer.zero_shot_contact_map_jacobian(sequence, batch_size=8)))
+        engineer._model.linear.weight.data.mul_(1e5)
+        self.assertTrue(np.array_equal(contact_map, engineer.zero_shot_contact_map_jacobian(sequence, batch_size=8)))
 
     def test_contact_map_jacobian_with_an_override_of_the_categorical_jacobian(self):
         """ A subclass overriding _compute_categorical_jacobian(sequence, batch_size), as nanoPLM does,
@@ -494,8 +492,11 @@ class BioEngineerTests(unittest.TestCase):
         self.assertEqual(engineer.last_jacobian_precision, "fp32")
 
     def test_contact_map_jacobian_rejects_an_unknown_precision(self):
-        with self.assertRaises(ValueError):
-            _StandardEngineer().zero_shot_contact_map_jacobian(self.jacobian_sequence, jacobian_precision="fp8")
+        for jacobian_precision in ["fp8", "auto"]:
+            with self.subTest(jacobian_precision=jacobian_precision):
+                with self.assertRaises(ValueError):
+                    _StandardEngineer().zero_shot_contact_map_jacobian(self.jacobian_sequence,
+                                                                       jacobian_precision=jacobian_precision)
 
     def test_contact_map_conversion_matches_numpy_reference(self):
         """ Checks that the torch contact map conversion matches the numpy implementation it was ported from """
