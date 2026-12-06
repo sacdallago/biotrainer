@@ -21,8 +21,6 @@ class BioEngineerModelWrapper(ABC, BiotrainerTokenizerMixin):
         self._model = model
         self._tokenizer = tokenizer
         self._device = device
-        # Precision the last categorical Jacobian was computed in
-        self.last_jacobian_precision = None
 
     def max_context_length(self) -> int:
         """ Maximum number of tokens the model can process in one forward pass, including special tokens
@@ -246,8 +244,6 @@ class BioEngineerModelWrapper(ABC, BiotrainerTokenizerMixin):
             logger.warning(f"Categorical Jacobian of {self._name} is not finite in {jacobian_precision}, "
                            f"recomputing it in fp32")
             categorical_jacobian = self._compute_categorical_jacobian(sequence, batch_size)
-            reduced_precision = False
-        self.last_jacobian_precision = jacobian_precision if reduced_precision else "fp32"
         # MPS has no float64, so the conversion runs on the CPU there
         if categorical_jacobian.device.type == "mps":
             categorical_jacobian = categorical_jacobian.cpu()

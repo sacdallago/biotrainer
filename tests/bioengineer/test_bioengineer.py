@@ -444,7 +444,6 @@ class BioEngineerTests(unittest.TestCase):
                                                                           jacobian_precision=precision)
                     contact_maps[precision] = contact_map
 
-                    self.assertEqual(engineer.last_jacobian_precision, precision)
                     self.assertFalse(np.array_equal(contact_map, contact_map_fp32),
                                      f"The forward passes did not run in {precision}!")
                     np.testing.assert_allclose(contact_map, contact_map_fp32, rtol=0, atol=1e-2)
@@ -461,17 +460,19 @@ class BioEngineerTests(unittest.TestCase):
         sequence = self.jacobian_sequence
 
         with mock.patch("biotrainer.bioengineer.interfaces.base.is_device_cuda", return_value=True):
+            contact_map_fp32 = engineer.zero_shot_contact_map_jacobian(sequence, batch_size=8,
+                                                                       jacobian_precision="fp32")
             with self.assertLogs(base.logger, level="WARNING") as logs:
                 contact_map = engineer.zero_shot_contact_map_jacobian(sequence, batch_size=8)
-                self.assertEqual(engineer.last_jacobian_precision, "fp32")
                 # Back to weights that do not overflow, so the next protein stays in fp16
                 engineer._model.linear.weight.data.div_(1e5)
-                engineer.zero_shot_contact_map_jacobian(sequence[::-1], batch_size=8)
-                self.assertEqual(engineer.last_jacobian_precision, "fp16")
+                next_contact_map = engineer.zero_shot_contact_map_jacobian(sequence[::-1], batch_size=8)
+            next_contact_map_fp32 = engineer.zero_shot_contact_map_jacobian(sequence[::-1], batch_size=8,
+                                                                            jacobian_precision="fp32")
 
         self.assertEqual(len(logs.records), 1)
-        engineer._model.linear.weight.data.mul_(1e5)
-        self.assertTrue(np.array_equal(contact_map, engineer.zero_shot_contact_map_jacobian(sequence, batch_size=8)))
+        self.assertTrue(np.array_equal(contact_map, contact_map_fp32), "The fallback did not recompute in fp32!")
+        self.assertFalse(np.array_equal(next_contact_map, next_contact_map_fp32), "The next protein did not try fp16!")
 
     def test_contact_map_jacobian_with_an_override_of_the_categorical_jacobian(self):
         """ A subclass overriding _compute_categorical_jacobian(sequence, batch_size), as nanoPLM does,
@@ -488,8 +489,12 @@ class BioEngineerTests(unittest.TestCase):
     def test_contact_map_jacobian_is_in_fp32_off_cuda(self):
         """ Off CUDA the contact map is computed in fp32, whatever jacobian_precision asks for """
         engineer = _StandardEngineer()
-        engineer.zero_shot_contact_map_jacobian(self.jacobian_sequence, batch_size=8, jacobian_precision="fp16")
-        self.assertEqual(engineer.last_jacobian_precision, "fp32")
+        engineer._model = _LinearLocalModel()
+        contact_map_fp32 = engineer.zero_shot_contact_map_jacobian(self.jacobian_sequence, batch_size=8,
+                                                                   jacobian_precision="fp32")
+        contact_map = engineer.zero_shot_contact_map_jacobian(self.jacobian_sequence, batch_size=8,
+                                                              jacobian_precision="fp16")
+        self.assertTrue(np.array_equal(contact_map, contact_map_fp32))
 
     def test_contact_map_jacobian_rejects_an_unknown_precision(self):
         for jacobian_precision in ["fp8", "auto"]:
