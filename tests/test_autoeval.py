@@ -280,8 +280,10 @@ class AutoevalTests(unittest.TestCase):
                                 custom_bioengineer=BioEngineer.from_baseline(
                                     baseline=BioEngineerBaseline.RANDOM_BASELINE),
                                 custom_storage_path=TEST_CONTACT_STORAGE)
-            with self.assertRaisesRegex(ValueError, "fp8"):
-                autoeval.pbc_zeroshot_contact(jacobian_precision="fp8")
+            for jacobian_precision in ["fp8", "auto"]:
+                with self.subTest(jacobian_precision=jacobian_precision):
+                    with self.assertRaisesRegex(ValueError, jacobian_precision):
+                        autoeval.pbc_zeroshot_contact(jacobian_precision=jacobian_precision)
 
     def test_autoeval_dev_then_full_eval_preserves_framework_reports(self):
         """ Checks that running dev mode followed by full eval mode preserves all results in the framework report """

@@ -238,7 +238,7 @@ def get_optimal_window(
 
 
 # Precisions the forward passes of the categorical Jacobian can run in
-JACOBIAN_PRECISIONS = ("auto", "fp16", "bf16", "fp32")
+JACOBIAN_PRECISIONS = ("fp16", "bf16", "fp32")
 
 
 def prepare_cat_jac_mutations(

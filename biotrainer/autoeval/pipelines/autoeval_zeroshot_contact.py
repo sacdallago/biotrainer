@@ -26,7 +26,7 @@ def autoeval_zeroshot_contact_pipeline(framework: AutoEvalFramework,
                                        framework_report: ContactFrameworkReport,
                                        device=None,
                                        batch_size: int = 32,
-                                       jacobian_precision: str = "auto",
+                                       jacobian_precision: str = "fp16",
                                        ):
     assert bioengineer is not None, f"BioEngineer could not be initialized for embedder {embedder_name}!"
 

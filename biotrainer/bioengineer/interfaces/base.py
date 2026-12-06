@@ -21,8 +21,6 @@ class BioEngineerModelWrapper(ABC, BiotrainerTokenizerMixin):
         self._model = model
         self._tokenizer = tokenizer
         self._device = device
-        # Set once a categorical Jacobian overflowed in fp16, so jacobian_precision="auto" stops trying fp16
-        self._jacobian_fp16_overflowed = False
         # Precision the last categorical Jacobian was computed in
         self.last_jacobian_precision = None
 
@@ -227,7 +225,7 @@ class BioEngineerModelWrapper(ABC, BiotrainerTokenizerMixin):
         return results
 
     def zero_shot_contact_map_jacobian(self, sequence: str, batch_size: int = 32,
-                                       jacobian_precision: str = "auto") -> np.ndarray:
+                                       jacobian_precision: str = "fp16") -> np.ndarray:
         """
         Derive contact map from categorical Jacobian.
 
@@ -238,24 +236,18 @@ class BioEngineerModelWrapper(ABC, BiotrainerTokenizerMixin):
             raise ValueError(f"Jacobian precision {jacobian_precision} not supported, "
                              f"must be one of {JACOBIAN_PRECISIONS}!")
         # Reduced precision only pays off on CUDA
-        if not is_device_cuda(self._device):
-            jacobian_precision = "fp32"
-        # "auto" is fp16 until the Jacobian was not finite in fp16 once, then fp32 for the rest of the run
-        if jacobian_precision == "auto":
-            jacobian_precision = "fp32" if self._jacobian_fp16_overflowed else "fp16"
-        # Run the forward passes in the requested precision, and recompute them in fp32 if that overflows
-        for precision in [jacobian_precision, "fp32"]:
-            dtype = torch.bfloat16 if precision == "bf16" else torch.float16
-            with torch.autocast(device_type=torch.device(self._device or "cpu").type, dtype=dtype,
-                                enabled=precision != "fp32"):
-                categorical_jacobian = self._compute_categorical_jacobian(sequence, batch_size)
-            if precision == "fp32" or torch.isfinite(categorical_jacobian).all():
-                break
-            if precision == "fp16":
-                self._jacobian_fp16_overflowed = True
-            logger.warning(f"Categorical Jacobian of {self._name} is not finite in {precision}, "
+        reduced_precision = jacobian_precision != "fp32" and is_device_cuda(self._device)
+        dtype = torch.bfloat16 if jacobian_precision == "bf16" else torch.float16
+        with torch.autocast(device_type=torch.device(self._device or "cpu").type, dtype=dtype,
+                            enabled=reduced_precision):
+            categorical_jacobian = self._compute_categorical_jacobian(sequence, batch_size)
+        # Reduced precision can overflow, so a Jacobian that is not finite is recomputed in fp32
+        if reduced_precision and not torch.isfinite(categorical_jacobian).all():
+            logger.warning(f"Categorical Jacobian of {self._name} is not finite in {jacobian_precision}, "
                            f"recomputing it in fp32")
-        self.last_jacobian_precision = precision
+            categorical_jacobian = self._compute_categorical_jacobian(sequence, batch_size)
+            reduced_precision = False
+        self.last_jacobian_precision = jacobian_precision if reduced_precision else "fp32"
         # MPS has no float64, so the conversion runs on the CPU there
         if categorical_jacobian.device.type == "mps":
             categorical_jacobian = categorical_jacobian.cpu()
