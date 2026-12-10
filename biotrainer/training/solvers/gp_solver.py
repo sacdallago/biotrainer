@@ -13,6 +13,9 @@ from ...shared import get_logger
 
 logger = get_logger(__name__)
 
+# Will raise a warning if this many training samples would be stored
+_LARGE_CHECKPOINT_SAMPLES = 10_000
+
 try:
     import gpytorch
 except Exception as e:  # pragma: no cover - optional dependency
@@ -391,6 +394,13 @@ class GPSolver(Solver):
         save_file(state, str(save_path))
         if epoch == 0:
             logger.info(f"Checkpoint(s) will be stored at {save_path}")
+            if (
+                self._train_x is not None
+                and len(self._train_x) > _LARGE_CHECKPOINT_SAMPLES
+            ):
+                logger.warning(
+                    f"Serializing the GP will save {len(self._train_x)} training samples ({self._train_x.shape[1]} features)."
+                )
 
     def load_checkpoint(self, checkpoint_path: Path = None, resume_training: bool = False,
                         disable_pytorch_compile: bool = True):
