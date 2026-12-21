@@ -475,8 +475,6 @@ class ContactFrameworkReport(FrameworkReport):
                       per_protein_results: Dict[str, ContactSingleProteinResult],
                       dataset_result: ContactDatasetResult):
         self.task_results[task_name] = dataset_result
-        new_keys = set(per_protein_results.keys()) - set(self.per_protein_results.keys())
-        self.task_members[task_name] = list(new_keys)
         self.task_members[task_name] = list(per_protein_results.keys())
         self.per_protein_results.update(per_protein_results)
 
