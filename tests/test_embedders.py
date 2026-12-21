@@ -14,6 +14,7 @@ from biotrainer.embedding import (
 from biotrainer.embedding.huggingface import ESM2, HuggingfaceTransformerEmbedder
 
 # Token order of the facebook/esm2_* vocab.txt
+# Source: https://huggingface.co/biohub/esm2_t33_650M_UR50D/blob/main/vocab.txt
 _ESM2_VOCAB = ["<cls>", "<pad>", "<eos>", "<unk>", *"LAGVSERTIDPKQNFYMHWCXBUZO.-", "<null_1>", "<mask>"]
 
 
