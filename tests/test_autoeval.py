@@ -1,10 +1,13 @@
 import os
 import unittest
 import tempfile
+import warnings
 
 import numpy as np
 
 from pathlib import Path
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.metrics import average_precision_score
 from biotrainer.autoeval import AutoEval
 from biotrainer.autoeval.pipelines.autoeval_setup import _apply_task_filter
 from biotrainer_core.data_classes import ZeroShotMethod, BootstrappedMetric
@@ -14,7 +17,8 @@ from biotrainer_core.data_classes.autoeval import (
 )
 from biotrainer.autoeval.pipelines.autoeval_unsupervised import autoeval_unsupervised_pipeline
 from biotrainer.autoeval.pipelines.autoeval_supervised_contact import (
-    _InputDataset, _PerProteinData, _train_logistic_regression
+    LogisticRegressionHyperParameters, _InputDataset, _PerProteinData,
+    _compute_global_rms, _fit_logistic_regression, _train_logistic_regression
 )
 from biotrainer.autoeval.frameworks import PBCUnsupervisedFramework
 from biotrainer.bioengineer import BioEngineer, BioEngineerBaseline
@@ -85,6 +89,102 @@ class SupervisedContactClassifierTests(unittest.TestCase):
             clf = _train_logistic_regression(current_task_name="test", input_dataset=self._input_dataset())
             coefs.append(clf.coef_)
         self.assertTrue(np.array_equal(coefs[0], coefs[1]), "Supervised contact training depends on the global RNG!")
+
+    def test_supervised_contact_small_scale_float32_converges_and_recovers_signal(self):
+        """ APC-scale float32 features with dead heads converge cleanly without L2 collapse or weight blowup """
+        rng = np.random.default_rng(42)
+        n_train, n_test = 4000, 1000
+        n_informative, n_noisy, n_dead = 10, 290, 20
+        n_features = n_informative + n_noisy + n_dead
+
+        def make_features(n_samples: int) -> np.ndarray:
+            x = rng.normal(loc=0.0, scale=0.01, size=(n_samples, n_features)).astype(np.float32)
+            x[:, -n_dead:] = rng.normal(loc=0.0, scale=1e-7, size=(n_samples, n_dead)).astype(np.float32)
+            return x
+
+        true_w = np.zeros(n_features, dtype=np.float64)
+        true_w[:n_informative] = 150.0
+
+        x_train = make_features(n_train)
+        logits_train = x_train.astype(np.float64) @ true_w - 1.5
+        probs_train = 1.0 / (1.0 + np.exp(-logits_train))
+        y_train = (rng.random(n_train) < probs_train).astype(np.float32)
+
+        x_test = make_features(n_test)
+        logits_test = x_test.astype(np.float64) @ true_w - 1.5
+        probs_test = 1.0 / (1.0 + np.exp(-logits_test))
+        y_test = (rng.random(n_test) < probs_test).astype(np.float32)
+
+        # Build a matching synthetic validation protein
+        length = 50
+        val_attn = make_features(length * length).reshape(length, length, n_features)
+        val_attn = 0.5 * (val_attn + np.transpose(val_attn, (1, 0, 2)))
+        val_logits = val_attn.astype(np.float64) @ true_w - 1.5
+        val_cmap = (val_logits > 0.0).astype(np.float32)
+        val_dataset = [_PerProteinData(seq_id="val", sequence="A" * length,
+                                       ground_truth_contact_map=val_cmap,
+                                       attention_map=val_attn)]
+
+        x_train_orig = x_train.copy()
+        input_dataset = _InputDataset(x_train=x_train, y_train=y_train,
+                                      val_dataset=val_dataset, test_datasets={})
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ConvergenceWarning)
+            clf = _train_logistic_regression(current_task_name="test_small_scale",
+                                             input_dataset=input_dataset)
+
+        convergence_warnings = [w for w in caught if issubclass(w.category, ConvergenceWarning)]
+        self.assertEqual(len(convergence_warnings), 0,
+                         f"Unexpected ConvergenceWarning(s): {[str(w.message) for w in convergence_warnings]}")
+        self.assertEqual(clf.coef_.dtype, np.float32)
+
+        # x_train must be restored (not left scaled)
+        np.testing.assert_allclose(x_train, x_train_orig, rtol=1e-6, atol=1e-7)
+
+        # Strong signal recovery on raw unscaled test features (no L2 collapse)
+        test_probs = clf.predict_proba(x_test)[:, 1]
+        ap = average_precision_score(y_test, test_probs)
+        self.assertGreater(ap, 0.85, f"Expected strong AP > 0.85, got {ap:.4f}")
+
+        # No weight blowup on dead 1e-7 heads
+        coefs = np.abs(clf.coef_.ravel())
+        mean_informative = float(np.mean(coefs[:n_informative]))
+        max_dead = float(np.max(coefs[-n_dead:]))
+        self.assertGreater(mean_informative, 10.0)
+        self.assertLess(max_dead, 0.05 * mean_informative,
+                        f"Dead head weight blowup detected: max_dead={max_dead}, mean_informative={mean_informative}")
+
+    def test_supervised_contact_high_dim_esm3b_scale_float32(self):
+        """ High-dimensional (D=1440, ESM-3B scale) float32 fit converges cleanly with zero warnings """
+        rng = np.random.default_rng(123)
+        n_train, n_features = 4000, 1440
+        x_train = rng.normal(loc=0.0, scale=0.01, size=(n_train, n_features)).astype(np.float32)
+        logits = 120.0 * np.sum(x_train[:, :20].astype(np.float64), axis=1) - 1.0
+        y_train = (rng.random(n_train) < (1.0 / (1.0 + np.exp(-logits)))).astype(np.float32)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ConvergenceWarning)
+            clf = _fit_logistic_regression(x_train, y_train, LogisticRegressionHyperParameters())
+
+        convergence_warnings = [w for w in caught if issubclass(w.category, ConvergenceWarning)]
+        self.assertEqual(len(convergence_warnings), 0,
+                         f"Unexpected ConvergenceWarning(s): {[str(w.message) for w in convergence_warnings]}")
+        self.assertEqual(clf.coef_.dtype, np.float32)
+        self.assertTrue(np.all(np.isfinite(clf.coef_)))
+
+    def test_supervised_contact_zero_variance_input_safe(self):
+        """ All-zero input must not divide by zero or produce NaN/Inf weights """
+        x_train = np.zeros((200, 16), dtype=np.float32)
+        y_train = np.array([0.0, 1.0] * 100, dtype=np.float32)
+
+        self.assertEqual(_compute_global_rms(x_train), 1.0)
+        clf = _fit_logistic_regression(x_train, y_train, LogisticRegressionHyperParameters())
+
+        self.assertTrue(np.all(np.isfinite(clf.coef_)))
+        self.assertTrue(np.all(np.isfinite(clf.intercept_)))
+        probs = clf.predict_proba(x_train)
+        self.assertTrue(np.all(np.isfinite(probs)))
 
 
 class AutoevalTests(unittest.TestCase):
