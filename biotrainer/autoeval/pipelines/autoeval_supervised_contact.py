@@ -30,17 +30,37 @@ from ...embedding import get_embedding_service, CustomEmbedder, EmbedderInterfac
 
 @dataclass
 class LogisticRegressionHyperParameters:
-    solver: str = "saga"
+    solver: str = "lbfgs"
     l1_ratio: float = 0
-    C: float = 1  # Permutated
+    C: float = 1.0  # Permutated
+    max_iter: int = 500
     seed: int = 0
 
     @staticmethod
     def all() -> List[LogisticRegressionHyperParameters]:
         hps = []
-        for c in [0.5, 1, 1.5]:
+        for c in [0.01, 0.1, 1.0]:
             hps.append(LogisticRegressionHyperParameters(C=c))
         return hps
+
+
+def _to_float32_numpy(arr) -> np.ndarray:
+    if isinstance(arr, torch.Tensor):
+        return arr.detach().cpu().to(torch.float32).numpy()
+    return np.asarray(arr, dtype=np.float32)
+
+
+def _compute_global_rms(x: np.ndarray, chunk_size: int = 65536) -> float:
+    if x.size == 0:
+        return 1.0
+    sum_sq = 0.0
+    for start in range(0, x.shape[0], chunk_size):
+        chunk = x[start:start + chunk_size].reshape(-1)
+        sum_sq += float(np.einsum("i,i->", chunk, chunk, dtype=np.float64))
+    rms = float(np.sqrt(sum_sq / x.size))
+    if not np.isfinite(rms) or rms <= 0.0:
+        return 1.0
+    return rms
 
 
 @dataclass
@@ -78,11 +98,11 @@ def _generate_flat_pairwise_dataset_input(seq_data: List[SequenceData], embedder
 
         attention_map = embedder.compute_attention_map(sequence=sequence)
 
-        x.extend(attention_map[diag_idx, :].reshape(-1, attention_map.shape[-1]).to(torch.float32))
-        y.extend(ground_truth_contact_map[diag_idx].reshape(-1))
+        x.append(_to_float32_numpy(attention_map[diag_idx, :].reshape(-1, attention_map.shape[-1])))
+        y.append(np.asarray(ground_truth_contact_map[diag_idx].reshape(-1), dtype=np.float32))
 
-    x = np.asarray(x, dtype=np.float32)
-    y = np.asarray(y, dtype=np.float32)
+    x = np.concatenate(x, axis=0) if x else np.empty((0, 0), dtype=np.float32)
+    y = np.concatenate(y, axis=0) if y else np.empty((0,), dtype=np.float32)
     return x, y
 
 
@@ -154,33 +174,88 @@ def _load_data_and_generate_attention_maps(dataset_map: dict,
     return _InputDataset(x_train=x_train, y_train=y_train, val_dataset=val_dataset, test_datasets=test_datasets)
 
 
+def _fit_logistic_regression(
+        x_train: np.ndarray,
+        y_train: np.ndarray,
+        hp: LogisticRegressionHyperParameters,
+        *,
+        rms: Optional[float] = None,
+        already_scaled: bool = False,
+) -> LogisticRegression:
+    if rms is None:
+        rms = 1.0 if already_scaled else _compute_global_rms(x_train)
+
+    need_scale = (not already_scaled) and (rms != 1.0)
+    scale_in_place = need_scale and x_train.flags.writeable and np.issubdtype(x_train.dtype, np.floating)
+    x_fit = x_train
+    scale = None
+    if need_scale:
+        if scale_in_place:
+            scale = np.asarray(rms, dtype=x_train.dtype)
+            x_train /= scale
+        else:
+            dtype = x_train.dtype if np.issubdtype(x_train.dtype, np.floating) else np.float32
+            x_fit = x_train / np.asarray(rms, dtype=dtype)
+
+    try:
+        clf = LogisticRegression(
+            solver=hp.solver,
+            l1_ratio=hp.l1_ratio,
+            C=hp.C,
+            max_iter=hp.max_iter,
+            random_state=hp.seed,
+        )
+        clf.fit(x_fit, y_train)
+    finally:
+        if scale_in_place:
+            x_train *= scale
+
+    if rms != 1.0:
+        clf.coef_ = clf.coef_ / np.asarray(rms, dtype=clf.coef_.dtype)
+    return clf
+
+
 def _train_logistic_regression(current_task_name: str, input_dataset: _InputDataset) -> LogisticRegression:
     x_train = input_dataset.x_train
     y_train = input_dataset.y_train
     val_dataset = input_dataset.val_dataset
 
     hyper_params = LogisticRegressionHyperParameters.all()
+    rms = _compute_global_rms(x_train)
+    scale_in_place = rms != 1.0 and x_train.flags.writeable and np.issubdtype(x_train.dtype, np.floating)
+    x_scaled = x_train
+    scale = None
+    if rms != 1.0:
+        if scale_in_place:
+            scale = np.asarray(rms, dtype=x_train.dtype)
+            x_train /= scale
+        else:
+            dtype = x_train.dtype if np.issubdtype(x_train.dtype, np.floating) else np.float32
+            x_scaled = x_train / np.asarray(rms, dtype=dtype)
+
     best_clf = None
     best_long_p_at_l_val = -np.inf
-    for idx, hp in enumerate(hyper_params):
-        idx = idx + 1  # One-indexed for easier log reading
-        print(f"{current_task_name}: Training classifier {idx} (Total: {len(hyper_params)})")
-        # Train classifier on training data
-        # Logistic Regression (careful, liblinear does not support int64!)
-        clf = LogisticRegression(solver=hp.solver, l1_ratio=hp.l1_ratio, C=hp.C, random_state=hp.seed)
-        clf.fit(x_train, y_train)
+    try:
+        for idx, hp in enumerate(hyper_params):
+            idx = idx + 1  # One-indexed for easier log reading
+            print(f"{current_task_name}: Training classifier {idx} (Total: {len(hyper_params)})")
+            clf = _fit_logistic_regression(x_scaled, y_train, hp, rms=rms, already_scaled=True)
 
-        # Test on Val dataset
-        _, val_dataset_result = _test_logistic_regression(clf=clf, test_set_name=f"Val-Clf{idx}",
-                                                          per_protein_data=val_dataset,
-                                                          )
-        long_p_at_l2_val = val_dataset_result.long_PatL2()
-        print(f"{current_task_name}: long_P@L2 for hyperparameters {hp}: {long_p_at_l2_val}")
-        if long_p_at_l2_val is None:
-            raise ValueError(f"long_P@L2 not found in Val dataset result for hyperparameters: {hp}")
-        if long_p_at_l2_val > best_long_p_at_l_val:
-            best_clf = clf
-            best_long_p_at_l_val = long_p_at_l2_val
+            # Test on Val dataset
+            _, val_dataset_result = _test_logistic_regression(clf=clf, test_set_name=f"Val-Clf{idx}",
+                                                              per_protein_data=val_dataset,
+                                                              )
+            long_p_at_l2_val = val_dataset_result.long_PatL2()
+            print(f"{current_task_name}: long_P@L2 for hyperparameters {hp}: {long_p_at_l2_val}")
+            if long_p_at_l2_val is None:
+                raise ValueError(f"long_P@L2 not found in Val dataset result for hyperparameters: {hp}")
+            if long_p_at_l2_val > best_long_p_at_l_val:
+                best_clf = clf
+                best_long_p_at_l_val = long_p_at_l2_val
+    finally:
+        if scale_in_place:
+            x_train *= scale
+
     print(f"{current_task_name}: After {len(hyper_params)} hyper param combinations, "
           f"found best long_P@L2: {best_long_p_at_l_val} for linear classifier!")
     assert best_clf is not None, "Best classifier not found!"
@@ -198,6 +273,7 @@ def _test_logistic_regression(clf: LogisticRegression, test_set_name: str,
             assert embedder is not None, "Attention map not provided, but embedding service is None!"
             attention_map = embedder.compute_attention_map(sequence=data_point.sequence)
 
+        attention_map = _to_float32_numpy(attention_map)
         return (clf.predict_proba(attention_map.reshape(-1, attention_map.shape[-1]))[:, 1]
                 .reshape(data_point.ground_truth_contact_map.shape))
 
